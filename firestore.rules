@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Global Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function userRole() {
+      return getUserData().role;
+    }
+
+    function userCrgId() {
+      return getUserData().crgId;
+    }
+
+    function isManager() {
+      return isSignedIn() && userRole() == 'Manager';
+    }
+
+    function isAdmin() {
+      return isSignedIn() && userRole() == 'Admin';
+    }
+
+    function isCRGCommander() {
+      return isSignedIn() && userRole() == 'CRG-Commander';
+    }
+
+    function isCRGEncoder() {
+      return isSignedIn() && userRole() == 'CRG-Encoder';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Validation for Projects
+    function isValidProject(data) {
+      return data.keys().hasAll(['title', 'category', 'status']) &&
+             data.title is string && data.title.size() <= 200 &&
+             data.status in ['proposed', 'ongoing', 'completed', 'postponed', 'on hold'];
+    }
+
+    // Validation for Pending Approvals
+    function isValidApproval(data) {
+      return data.keys().hasAll(['type', 'data', 'status', 'requestedBy', 'requestedAt', 'requesterRole']) &&
+             data.status == 'pending' &&
+             data.requestedBy == request.auth.uid &&
+             data.requesterRole in ['Manager', 'Admin', 'CRG-Commander', 'CRG-Encoder'] &&
+             ((data.requesterRole == 'CRG-Encoder' || data.requesterRole == 'CRG-Commander') ? (data.crgId == userCrgId()) : true);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Allow users to see all profiles (for management/display)
+      allow read: if isSignedIn();
+      // Only Manager can perform administrative writes (Add/Delete/Role changes)
+      // isOwner is kept for self-service updates if applicable (like status/lastActive)
+      allow write: if isManager() || isOwner(userId);
+    }
+
+    match /projects/{projectId} {
+      allow read: if true;
+      // Writing to projects (CREATE/UPDATE/DELETE) must only happen during approval processing
+      // Usually, the approver performs this write along with the approval status update.
+      allow write: if isManager() || isCRGCommander();
+    }
+
+    match /investors/{investorId} {
+      allow read: if true;
+      allow write: if isManager() || isCRGCommander();
+    }
+
+    match /pending_approvals/{approvalId} {
+      allow read: if isSignedIn();
+      
+      allow create: if (isManager() || isAdmin() || isCRGCommander() || isCRGEncoder()) && isValidApproval(incoming());
+      
+      allow update: if (
+        // Manager can approve/reject any pending approval
+        (isManager() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt'])) ||
+        // CRG-Commander approves CRG-Encoder
+        (isCRGCommander() && existing().requesterRole == 'CRG-Encoder' && existing().crgId == userCrgId() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewedAt']))
+      );
+      
+      allow delete: if isManager() || isCRGCommander();
+    }
+
+    match /message_inquiries/{inquiryId} {
+      allow read: if isManager() || isAdmin() || isCRGCommander() || isCRGEncoder();
+      allow create: if true; // Public contact form
+      allow update: if isManager() || isAdmin() || isCRGCommander() || isCRGEncoder();
+      allow delete: if isManager() || isAdmin();
+    }
+
+    // Connection test
+    match /test/connection {
+      allow read: if true;
+    }
+  }
+}
